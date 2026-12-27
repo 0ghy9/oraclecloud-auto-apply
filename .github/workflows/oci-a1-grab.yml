@@ -2,11 +2,9 @@ name: OCI A1 Instance Auto Grab
 
 on:
   schedule:
-    # 全天每 15 分钟尝试一次；每次运行只发起一次创建或扩容请求
     - cron: '*/15 * * * *'
   workflow_dispatch:
 
-# 避免定时任务延迟后与下一次运行重叠，从而同时向 OCI 发起请求
 concurrency:
   group: oci-a1-grab
   cancel-in-progress: false
@@ -14,7 +12,7 @@ concurrency:
 jobs:
   grab-a1-instance:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
     env:
       OCI_CLI_VENV: ${{ github.workspace }}/.cache/oci-cli-venv
       SUPPRESS_LABEL_WARNING: 'True'
@@ -23,59 +21,36 @@ jobs:
       OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
       OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
       OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
-
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
       - name: Cache OCI CLI environment
         id: oci-cli-cache
         uses: actions/cache@v4
         with:
           path: ${{ env.OCI_CLI_VENV }}
           key: oci-cli-venv-${{ runner.os }}-${{ runner.arch }}-py3.11-v1
-
-      - name: Cache pip packages
-        if: steps.oci-cli-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: pip-oci-cli-${{ runner.os }}-${{ runner.arch }}-py3.11
-
       - name: Install OCI CLI
         if: steps.oci-cli-cache.outputs.cache-hit != 'true'
         run: |
           python -m venv --copies "$OCI_CLI_VENV"
           "$OCI_CLI_VENV/bin/pip" install --upgrade pip oci-cli
-
       - name: Add OCI CLI to PATH
         run: |
           echo "$OCI_CLI_VENV/bin" >> "$GITHUB_PATH"
           "$OCI_CLI_VENV/bin/oci" --version
-
       - name: Configure OCI CLI
         run: |
-          # 清理 Secret 中可能混入的空格/换行
           REGION=$(printf '%s' "$OCI_CLI_REGION" | tr -d '[:space:]')
-          echo "REGION=[${REGION}]"
-          # 强制 IPv4：GitHub runner 的 IPv6 出口不通，会导致 OCI CLI 超时
           sudo sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6' || true
           sudo sh -c 'grep -q "precedence ::ffff:0:0/96" /etc/gai.conf || echo "precedence ::ffff:0:0/96 100" >> /etc/gai.conf' || true
-          echo "=== 网络连通性检查 ==="
-          curl -4 -sS -m 15 -o /dev/null -w "OCI IPv4 HTTP:%{http_code}\n" "https://iaas.${REGION}.oraclecloud.com/" || echo "OCI IPv4 unreachable"
-          getent ahostsv4 "iaas.${REGION}.oraclecloud.com" | head -3 || true
-
           mkdir -p ~/.oci
           printf '%s\n' "$OCI_CLI_KEY_CONTENT" > ~/.oci/oci_api_key.pem
           chmod 600 ~/.oci/oci_api_key.pem
-          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=~/.oci/oci_api_key.pem\n' \
-            "$OCI_CLI_USER" "$OCI_CLI_FINGERPRINT" "$OCI_CLI_TENANCY" "$REGION" > ~/.oci/config
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=~/.oci/oci_api_key.pem\n' "$OCI_CLI_USER" "$OCI_CLI_FINGERPRINT" "$OCI_CLI_TENANCY" "$REGION" > ~/.oci/config
           chmod 600 ~/.oci/config
-          echo "=== OCI CLI 验证 ==="
-          oci iam region list --output table || echo "region list failed, continue"
-
       - name: Grab or Scale A1 Instance
         env:
           OCI_COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
@@ -84,158 +59,77 @@ jobs:
           OCI_IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
           OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
         run: |
-          set +e  # 不因命令失败而退出
-
+          set +e
           TARGET_OCPUS=2
           TARGET_MEMORY=12
-
-          # 扩容路径定义
-          SCALE_OCPUS=(1 2)
-          SCALE_MEMORY=(6 12)
-
-          # 三个可用域按运行次数轮换，每次运行只盯一个 AD
+          OCI="oci --connection-timeout 10 --read-timeout 60"
           AD_BASE=$(printf '%s' "$OCI_AVAILABILITY_DOMAIN" | tr -d '[:space:]')
           AD_BASE=${AD_BASE%-*}
-          AD_INDEX=$(( (${{ github.run_number }} - 1) % 3 + 1 ))
-          AD="${AD_BASE}-${AD_INDEX}"
-          echo "本次目标可用域: $AD"
-
-          # ============================================
-          # 第一步：查询所有现有 A1 实例（不限 AD，防止重复创建）
-          # ============================================
+          check_existing() {
+            INSTANCE_ID=""
+            INSTANCE_STATE=""
+            for STATE_FILTER in RUNNING STOPPED PROVISIONING STARTING; do
+              RESULT=$($OCI compute instance list --compartment-id "$OCI_COMPARTMENT_ID" --lifecycle-state "$STATE_FILTER" --query "data[?\"shape\"=='VM.Standard.A1.Flex']" 2>&1)
+              ID=$(echo "$RESULT" | jq -r '.[0].id // empty' 2>/dev/null)
+              if [ -n "$ID" ]; then INSTANCE_ID="$ID"; INSTANCE_STATE="$STATE_FILTER"; return 0; fi
+            done
+            return 1
+          }
           echo "=== 检查现有 A1 实例 ==="
-
-          INSTANCE_ID=""
-          INSTANCE_STATE=""
-
-          for STATE_FILTER in RUNNING STOPPED; do
-            RESULT=$(oci compute instance list \
-              --compartment-id "$OCI_COMPARTMENT_ID" \
-              --lifecycle-state "$STATE_FILTER" \
-              --query "data[?\"shape\"=='VM.Standard.A1.Flex']" \
-              2>&1)
-            ID=$(echo "$RESULT" | jq -r '.[0].id // empty' 2>/dev/null)
-            if [ -n "$ID" ]; then
-              INSTANCE_ID="$ID"
-              INSTANCE_STATE="$STATE_FILTER"
-              echo "发现 ${STATE_FILTER} 状态的 A1 实例: $INSTANCE_ID"
-              break
-            fi
-          done
-
-          # ============================================
-          # 第二步：无实例 → 尝试创建 1C/6G
-          # ============================================
-          if [ -z "$INSTANCE_ID" ]; then
-            echo "=== 无现有 A1 实例，尝试创建 ==="
-            echo "尝试创建 ${SCALE_OCPUS[0]}C / ${SCALE_MEMORY[0]}G 实例，AD: $AD ..."
-
-            CREATE_RESULT=$(oci compute instance launch \
-              --compartment-id "$OCI_COMPARTMENT_ID" \
-              --availability-domain "$AD" \
-              --shape "VM.Standard.A1.Flex" \
-              --shape-config "{\"ocpus\": ${SCALE_OCPUS[0]}, \"memoryInGBs\": ${SCALE_MEMORY[0]}}" \
-              --image-id "$OCI_IMAGE_ID" \
-              --subnet-id "$OCI_SUBNET_ID" \
-              --assign-public-ip true \
-              --metadata "{\"ssh_authorized_keys\": \"$OCI_SSH_PUBLIC_KEY\"}" \
-              --display-name "A1-Auto-Grabbed" \
-              2>&1)
-
-            if echo "$CREATE_RESULT" | jq -e '.data.id' > /dev/null 2>&1; then
-              INSTANCE_ID=$(echo "$CREATE_RESULT" | jq -r '.data.id')
-              echo "实例创建成功! ID: $INSTANCE_ID"
-              echo "当前配置: ${SCALE_OCPUS[0]}C / ${SCALE_MEMORY[0]}G，AD: $AD"
-              echo "本次创建完成，等待下次运行再扩容。"
-              exit 0
-            else
-              echo "创建失败:"
-              echo "$CREATE_RESULT" | jq -r '.code // empty, .message // empty' 2>/dev/null || echo "$CREATE_RESULT"
-              echo "下次运行将重试。"
-              exit 0
-            fi
-          fi
-
-          # ============================================
-          # 第三步：已有实例 → 检查配置并尝试扩容
-          # ============================================
-          echo "=== 检查实例当前配置 ==="
-          CURRENT_CONFIG=$(oci compute instance get \
-            --instance-id "$INSTANCE_ID" \
-            --query 'data."shape-config"' \
-            2>&1)
-
-          CURRENT_OCPUS=$(echo "$CURRENT_CONFIG" | jq -r '.ocpus // 0' 2>/dev/null)
-          CURRENT_MEMORY=$(echo "$CURRENT_CONFIG" | jq -r '."memory-in-gbs" // 0' 2>/dev/null)
-
-          # 转为整数比较
-          CURRENT_OCPUS=${CURRENT_OCPUS%.*}
-          CURRENT_MEMORY=${CURRENT_MEMORY%.*}
-
-          echo "当前配置: ${CURRENT_OCPUS}C / ${CURRENT_MEMORY}G"
-          echo "目标配置: ${TARGET_OCPUS}C / ${TARGET_MEMORY}G"
-
-          if [ "$CURRENT_OCPUS" -ge "$TARGET_OCPUS" ] 2>/dev/null; then
-            echo "已达到目标配置，无需扩容。"
-            # 如果实例是 STOPPED 的，启动它
-            if [ "$INSTANCE_STATE" = "STOPPED" ]; then
-              echo "实例处于停止状态，启动实例..."
-              oci compute instance action --instance-id "$INSTANCE_ID" --action START 2>&1
-            fi
-            exit 0
-          fi
-
-          # 确定下一级扩容目标
-          NEXT_OCPUS=$TARGET_OCPUS
-          NEXT_MEMORY=$TARGET_MEMORY
-          for i in "${!SCALE_OCPUS[@]}"; do
-            if [ "${SCALE_OCPUS[$i]}" -gt "$CURRENT_OCPUS" ] 2>/dev/null; then
-              NEXT_OCPUS=${SCALE_OCPUS[$i]}
-              NEXT_MEMORY=${SCALE_MEMORY[$i]}
-              break
-            fi
-          done
-
-          echo "=== 尝试扩容到 ${NEXT_OCPUS}C / ${NEXT_MEMORY}G ==="
-
-          # 如果实例在运行，先停止
-          if [ "$INSTANCE_STATE" = "RUNNING" ]; then
-            echo "停止实例以进行扩容..."
-            oci compute instance action --instance-id "$INSTANCE_ID" --action SOFTSTOP 2>&1
-            echo "等待实例停止..."
-            sleep 60
-
-            # 确认实例已停止
-            for i in $(seq 1 10); do
-              STATE=$(oci compute instance get \
-                --instance-id "$INSTANCE_ID" \
-                --query 'data."lifecycle-state"' \
-                --raw-output 2>&1)
-              echo "实例状态: $STATE"
-              if [ "$STATE" = "STOPPED" ]; then
+          if check_existing; then
+            echo "已有 A1 实例: $INSTANCE_ID 状态: $INSTANCE_STATE"
+          else
+            echo "=== 无现有实例，循环抢机约 12 分钟（三个 AD 轮换）==="
+            DEADLINE=$(( $(date +%s) + 720 ))
+            ATTEMPT=0
+            while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+              ATTEMPT=$((ATTEMPT + 1))
+              AD_INDEX=$(( (ATTEMPT - 1) % 3 + 1 ))
+              AD="${AD_BASE}-${AD_INDEX}"
+              echo "--- 第 ${ATTEMPT} 次尝试 AD: $AD ---"
+              CREATE_RESULT=$($OCI compute instance launch --compartment-id "$OCI_COMPARTMENT_ID" --availability-domain "$AD" --shape "VM.Standard.A1.Flex" --shape-config "{\"ocpus\": 1, \"memoryInGBs\": 6}" --image-id "$OCI_IMAGE_ID" --subnet-id "$OCI_SUBNET_ID" --assign-public-ip true --metadata "{\"ssh_authorized_keys\": \"$OCI_SSH_PUBLIC_KEY\"}" --display-name "A1-Auto-Grabbed" 2>&1)
+              if echo "$CREATE_RESULT" | jq -e '.data.id' > /dev/null 2>&1; then
+                INSTANCE_ID=$(echo "$CREATE_RESULT" | jq -r '.data.id')
+                INSTANCE_STATE="PROVISIONING"
+                echo "实例创建成功! ID: $INSTANCE_ID AD: $AD"
                 break
               fi
+              MSG=$(echo "$CREATE_RESULT" | jq -r '.message // empty' 2>/dev/null)
+              CODE=$(echo "$CREATE_RESULT" | jq -r '.code // empty' 2>/dev/null)
+              echo "失败 code=${CODE} message=${MSG}"
+              case "$CODE $MSG" in
+                *RequestException*|*timed\ out*)
+                  if check_existing; then echo "复查发现实例已创建: $INSTANCE_ID"; break; fi
+                  ;;
+              esac
+              sleep 45
+            done
+            if [ -z "$INSTANCE_ID" ]; then echo "本轮未抢到，等下一轮。"; exit 0; fi
+          fi
+          CURRENT_CONFIG=$($OCI compute instance get --instance-id "$INSTANCE_ID" --query 'data."shape-config"' 2>&1)
+          CURRENT_OCPUS=$(echo "$CURRENT_CONFIG" | jq -r '.ocpus // 0' 2>/dev/null)
+          CURRENT_OCPUS=${CURRENT_OCPUS%.*}
+          echo "当前配置: ${CURRENT_OCPUS}C 目标: ${TARGET_OCPUS}C/${TARGET_MEMORY}G"
+          if [ "$CURRENT_OCPUS" -ge "$TARGET_OCPUS" ] 2>/dev/null; then
+            echo "已达到目标配置。"
+            if [ "$INSTANCE_STATE" = "STOPPED" ]; then $OCI compute instance action --instance-id "$INSTANCE_ID" --action START 2>&1; fi
+            exit 0
+          fi
+          if [ "$INSTANCE_STATE" = "PROVISIONING" ] || [ "$INSTANCE_STATE" = "STARTING" ]; then
+            echo "实例刚创建，本轮不扩容，下轮再扩。"
+            exit 0
+          fi
+          if [ "$INSTANCE_STATE" = "RUNNING" ]; then
+            $OCI compute instance action --instance-id "$INSTANCE_ID" --action SOFTSTOP 2>&1
+            for i in $(seq 1 10); do
+              STATE=$($OCI compute instance get --instance-id "$INSTANCE_ID" --query 'data."lifecycle-state"' --raw-output 2>&1)
+              echo "实例状态: $STATE"
+              [ "$STATE" = "STOPPED" ] && break
               sleep 15
             done
           fi
-
-          echo "修改实例配置..."
-          UPDATE_RESULT=$(oci compute instance update \
-            --instance-id "$INSTANCE_ID" \
-            --shape-config "{\"ocpus\": ${NEXT_OCPUS}, \"memoryInGBs\": ${NEXT_MEMORY}}" \
-            --force \
-            2>&1)
-
-          if echo "$UPDATE_RESULT" | jq -e '.data.id' > /dev/null 2>&1; then
-            echo "扩容成功! 新配置: ${NEXT_OCPUS}C / ${NEXT_MEMORY}G"
-          else
-            echo "扩容失败:"
-            echo "$UPDATE_RESULT" | jq -r '.code // empty, .message // empty' 2>/dev/null || echo "$UPDATE_RESULT"
-          fi
-
-          echo "启动实例..."
-          oci compute instance action --instance-id "$INSTANCE_ID" --action START 2>&1
-          echo "实例启动命令已发送。"
-
+          UPDATE_RESULT=$($OCI compute instance update --instance-id "$INSTANCE_ID" --shape-config "{\"ocpus\": ${TARGET_OCPUS}, \"memoryInGBs\": ${TARGET_MEMORY}}" --force 2>&1)
+          if echo "$UPDATE_RESULT" | jq -e '.data.id' > /dev/null 2>&1; then echo "扩容成功!"; else echo "扩容失败:"; echo "$UPDATE_RESULT" | jq -r '.code // empty, .message // empty' 2>/dev/null; fi
+          $OCI compute instance action --instance-id "$INSTANCE_ID" --action START 2>&1
           echo "=== 完成 ==="
           exit 0
