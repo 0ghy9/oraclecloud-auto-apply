@@ -56,6 +56,10 @@ jobs:
 
       - name: Configure OCI CLI
         run: |
+          # GitHub runner 的 IPv6 出口可能导致 OCI 请求超时，强制走 IPv4
+          sudo sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6' || true
+          echo "=== 网络连通性检查 ==="
+          curl -4 -sS -m 15 -o /dev/null -w "OCI endpoint HTTP:%{http_code}\n" "https://iaas.${OCI_CLI_REGION}.oraclecloud.com/20160918/regions" || echo "OCI endpoint unreachable"
           mkdir -p ~/.oci
           echo "$OCI_CLI_KEY_CONTENT" > ~/.oci/oci_api_key.pem
           chmod 600 ~/.oci/oci_api_key.pem
@@ -68,8 +72,8 @@ jobs:
           key_file=~/.oci/oci_api_key.pem
           EOF
           chmod 600 ~/.oci/config
-          # 验证配置
-          oci iam region list --output table
+          # 验证配置（网络波动不阻断抢机流程）
+          oci iam region list --output table || echo "region list check failed, continue"
 
       - name: Grab or Scale A1 Instance
         env:
