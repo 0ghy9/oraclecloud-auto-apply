@@ -56,24 +56,18 @@ jobs:
 
       - name: Configure OCI CLI
         run: |
-          # GitHub runner 的 IPv6 出口可能导致 OCI 请求超时，强制走 IPv4
-          sudo sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6' || true
+          # 清理 Secret 中可能混入的空格/换行，避免 URL 和 config 异常
+          REGION=$(printf '%s' "$OCI_CLI_REGION" | tr -d '[:space:]')
+          echo "REGION=[${REGION}]"
           echo "=== 网络连通性检查 ==="
-          curl -4 -sS -m 15 -o /dev/null -w "OCI endpoint HTTP:%{http_code}\n" "https://iaas.${OCI_CLI_REGION}.oraclecloud.com/20160918/regions" || echo "OCI endpoint unreachable"
+          curl -4 -sS -m 15 -o /dev/null -w "OCI IPv4 HTTP:%{http_code}\n" "https://iaas.eu-frankfurt-1.oraclecloud.com/20160918/regions" || echo "OCI IPv4 unreachable"
+
           mkdir -p ~/.oci
-          echo "$OCI_CLI_KEY_CONTENT" > ~/.oci/oci_api_key.pem
+          printf '%s\n' "$OCI_CLI_KEY_CONTENT" > ~/.oci/oci_api_key.pem
           chmod 600 ~/.oci/oci_api_key.pem
-          cat > ~/.oci/config <<EOF
-          [DEFAULT]
-          user=${OCI_CLI_USER}
-          fingerprint=${OCI_CLI_FINGERPRINT}
-          tenancy=${OCI_CLI_TENANCY}
-          region=${OCI_CLI_REGION}
-          key_file=~/.oci/oci_api_key.pem
-          EOF
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=~/.oci/oci_api_key.pem\n' \
+            "$OCI_CLI_USER" "$OCI_CLI_FINGERPRINT" "$OCI_CLI_TENANCY" "$REGION" > ~/.oci/config
           chmod 600 ~/.oci/config
-          # 验证配置（网络波动不阻断抢机流程）
-          oci iam region list --output table || echo "region list check failed, continue"
 
       - name: Grab or Scale A1 Instance
         env:
