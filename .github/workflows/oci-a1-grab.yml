@@ -17,6 +17,7 @@ jobs:
 
     env:
       OCI_CLI_VENV: ${{ github.workspace }}/.cache/oci-cli-venv
+      SUPPRESS_LABEL_WARNING: 'True'
       OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
       OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
       OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
@@ -56,11 +57,15 @@ jobs:
 
       - name: Configure OCI CLI
         run: |
-          # 清理 Secret 中可能混入的空格/换行，避免 URL 和 config 异常
+          # 清理 Secret 中可能混入的空格/换行
           REGION=$(printf '%s' "$OCI_CLI_REGION" | tr -d '[:space:]')
           echo "REGION=[${REGION}]"
+          # 强制 IPv4：GitHub runner 的 IPv6 出口不通，会导致 OCI CLI 超时
+          sudo sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6' || true
+          sudo sh -c 'grep -q "precedence ::ffff:0:0/96" /etc/gai.conf || echo "precedence ::ffff:0:0/96 100" >> /etc/gai.conf' || true
           echo "=== 网络连通性检查 ==="
-          curl -4 -sS -m 15 -o /dev/null -w "OCI IPv4 HTTP:%{http_code}\n" "https://iaas.eu-frankfurt-1.oraclecloud.com/20160918/regions" || echo "OCI IPv4 unreachable"
+          curl -4 -sS -m 15 -o /dev/null -w "OCI IPv4 HTTP:%{http_code}\n" "https://iaas.${REGION}.oraclecloud.com/" || echo "OCI IPv4 unreachable"
+          getent ahostsv4 "iaas.${REGION}.oraclecloud.com" | head -3 || true
 
           mkdir -p ~/.oci
           printf '%s\n' "$OCI_CLI_KEY_CONTENT" > ~/.oci/oci_api_key.pem
@@ -68,6 +73,8 @@ jobs:
           printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=~/.oci/oci_api_key.pem\n' \
             "$OCI_CLI_USER" "$OCI_CLI_FINGERPRINT" "$OCI_CLI_TENANCY" "$REGION" > ~/.oci/config
           chmod 600 ~/.oci/config
+          echo "=== OCI CLI 验证 ==="
+          oci iam region list --output table || echo "region list failed, continue"
 
       - name: Grab or Scale A1 Instance
         env:
@@ -86,8 +93,15 @@ jobs:
           SCALE_OCPUS=(1 2)
           SCALE_MEMORY=(6 12)
 
+          # 三个可用域按运行次数轮换，每次运行只盯一个 AD
+          AD_BASE=$(printf '%s' "$OCI_AVAILABILITY_DOMAIN" | tr -d '[:space:]')
+          AD_BASE=${AD_BASE%-*}
+          AD_INDEX=$(( (${{ github.run_number }} - 1) % 3 + 1 ))
+          AD="${AD_BASE}-${AD_INDEX}"
+          echo "本次目标可用域: $AD"
+
           # ============================================
-          # 第一步：查询所有现有 A1 实例（RUNNING / STOPPED）
+          # 第一步：查询所有现有 A1 实例（不限 AD，防止重复创建）
           # ============================================
           echo "=== 检查现有 A1 实例 ==="
 
@@ -97,7 +111,6 @@ jobs:
           for STATE_FILTER in RUNNING STOPPED; do
             RESULT=$(oci compute instance list \
               --compartment-id "$OCI_COMPARTMENT_ID" \
-              --availability-domain "$OCI_AVAILABILITY_DOMAIN" \
               --lifecycle-state "$STATE_FILTER" \
               --query "data[?\"shape\"=='VM.Standard.A1.Flex']" \
               2>&1)
@@ -115,11 +128,11 @@ jobs:
           # ============================================
           if [ -z "$INSTANCE_ID" ]; then
             echo "=== 无现有 A1 实例，尝试创建 ==="
-            echo "尝试创建 ${SCALE_OCPUS[0]}C / ${SCALE_MEMORY[0]}G 实例..."
+            echo "尝试创建 ${SCALE_OCPUS[0]}C / ${SCALE_MEMORY[0]}G 实例，AD: $AD ..."
 
             CREATE_RESULT=$(oci compute instance launch \
               --compartment-id "$OCI_COMPARTMENT_ID" \
-              --availability-domain "$OCI_AVAILABILITY_DOMAIN" \
+              --availability-domain "$AD" \
               --shape "VM.Standard.A1.Flex" \
               --shape-config "{\"ocpus\": ${SCALE_OCPUS[0]}, \"memoryInGBs\": ${SCALE_MEMORY[0]}}" \
               --image-id "$OCI_IMAGE_ID" \
@@ -132,7 +145,7 @@ jobs:
             if echo "$CREATE_RESULT" | jq -e '.data.id' > /dev/null 2>&1; then
               INSTANCE_ID=$(echo "$CREATE_RESULT" | jq -r '.data.id')
               echo "实例创建成功! ID: $INSTANCE_ID"
-              echo "当前配置: ${SCALE_OCPUS[0]}C / ${SCALE_MEMORY[0]}G"
+              echo "当前配置: ${SCALE_OCPUS[0]}C / ${SCALE_MEMORY[0]}G，AD: $AD"
               echo "本次创建完成，等待下次运行再扩容。"
               exit 0
             else
