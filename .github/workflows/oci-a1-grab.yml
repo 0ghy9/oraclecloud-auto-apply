@@ -12,7 +12,7 @@ concurrency:
 jobs:
   grab-a1-instance:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       OCI_CLI_VENV: ${{ github.workspace }}/.cache/oci-cli-venv
       SUPPRESS_LABEL_WARNING: 'True'
